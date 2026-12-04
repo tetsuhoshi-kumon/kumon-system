@@ -315,11 +315,45 @@ app.post('/api/students', async (req, res) => {
 
 app.put('/api/students/:id', async (req, res) => {
   try {
-    const targetId = req.body.newId ? String(req.body.newId).trim() : String(req.params.id);
-    const updatedStudent = await Student.findOneAndUpdate({ id: String(req.params.id).trim() }, { id: targetId, firstName: String(req.body.firstName || '').trim(), lastName: String(req.body.lastName || '').trim(), subject: req.body.subject || 'Math', parentPhone: req.body.parentPhone || '' }, { new: true });
-    await ActiveStudentSession.updateMany({ studentId: String(req.params.id) }, { studentId: targetId, firstName: updatedStudent.firstName, lastName: updatedStudent.lastName, subject: updatedStudent.subject, parentPhone: updatedStudent.parentPhone });
-    res.json({ success: true, message: `Updated student!` });
-  } catch (err) { res.status(500).json({ success: false, message: 'Failed.' }); }
+    const oldId = String(req.params.id || '').trim();
+    const targetId = req.body.newId ? String(req.body.newId).trim() : oldId;
+    if (!targetId) return res.status(400).json({ success: false, message: 'Student ID cannot be empty.' });
+    if (targetId !== oldId) {
+      const conflict = await Student.findOne({ id: targetId });
+      if (conflict) return res.status(400).json({ success: false, message: `ID "${targetId}" is already in use by ${conflict.firstName} ${conflict.lastName}.` });
+    }
+    const updatedStudent = await Student.findOneAndUpdate(
+      { id: oldId },
+      {
+        id: targetId,
+        firstName: String(req.body.firstName || '').trim(),
+        lastName: String(req.body.lastName || '').trim(),
+        subject: req.body.subject || 'Math',
+        parentPhone: req.body.parentPhone || ''
+      },
+      { new: true }
+    );
+    if (!updatedStudent) return res.status(404).json({ success: false, message: 'Student not found.' });
+    await ActiveStudentSession.updateMany(
+      { studentId: oldId },
+      {
+        studentId: targetId,
+        firstName: updatedStudent.firstName,
+        lastName: updatedStudent.lastName,
+        subject: updatedStudent.subject,
+        parentPhone: updatedStudent.parentPhone
+      }
+    );
+    await Book.updateMany(
+      { currentHolderId: oldId },
+      {
+        currentHolderId: targetId,
+        currentHolderName: `${updatedStudent.firstName} ${updatedStudent.lastName}`,
+        parentPhone: updatedStudent.parentPhone || ''
+      }
+    );
+    res.json({ success: true, message: `Updated ${updatedStudent.firstName} ${updatedStudent.lastName}!`, student: updatedStudent });
+  } catch (err) { res.status(500).json({ success: false, message: err.message || 'Failed to update student.' }); }
 });
 
 app.delete('/api/students/:id', async (req, res) => {
@@ -378,6 +412,7 @@ app.get('/api/employees-qr', async (req, res) => {
 
 app.get('/api/active-students', async (req, res) => {
   try {
+    await runMidnightAutoLogout();
     const active = await ActiveStudentSession.find().sort({ checkInTime: 1 });
     const now = new Date();
     res.json(active.map(s => ({ ...s.toObject(), checkInFormatted: getTime(new Date(s.checkInTime)), minutesInCenter: Math.round((now - new Date(s.checkInTime)) / 60000) })));
@@ -604,5 +639,63 @@ app.get('/api/export/book-inventory', async (req, res) => {
     res.header('Content-Type', 'text/csv').send(['ID,Title,Level,Status,Center'].concat(rows).join('\n'));
   } catch (e) { res.status(500).send('Error'); }
 });
+
+
+// ==========================================
+// AUTOMATIC MIDNIGHT LOGOUT (America/Los_Angeles)
+// ==========================================
+async function runMidnightAutoLogout() {
+  try {
+    const todayStr = getDate(new Date());
+
+    const activeStudents = await ActiveStudentSession.find();
+    for (const session of activeStudents) {
+      const checkInDate = new Date(session.checkInTime);
+      const sessionDayStr = getDate(checkInDate);
+      if (sessionDayStr !== todayStr) {
+        const logEntry = new StudentAttendanceLog({
+          subject: session.subject,
+          studentId: session.studentId,
+          lastName: session.lastName,
+          firstName: session.firstName,
+          checkIn: getTime(checkInDate),
+          checkOut: 'Auto (Midnight)',
+          durationMinutes: 0,
+          date: sessionDayStr
+        });
+        await logEntry.save();
+        await ActiveStudentSession.deleteOne({ _id: session._id });
+        console.log(`[Midnight Auto-Logout] Logged out student ${session.firstName} ${session.lastName} from ${sessionDayStr}`);
+      }
+    }
+
+    const activeStaff = await ActiveStaffSession.find();
+    for (const staff of activeStaff) {
+      const checkInDate = new Date(staff.checkInTime);
+      const sessionDayStr = getDate(checkInDate);
+      if (sessionDayStr !== todayStr) {
+        const logEntry = new StaffShiftLog({
+          role: staff.role,
+          id: staff.id,
+          lastName: staff.lastName,
+          firstName: staff.firstName,
+          clockIn: getTime(checkInDate),
+          clockOut: 'Auto (Midnight)',
+          durationMinutes: 0,
+          hoursWorked: 0,
+          date: sessionDayStr
+        });
+        await logEntry.save();
+        await ActiveStaffSession.deleteOne({ _id: staff._id });
+        console.log(`[Midnight Auto-Logout] Logged out staff ${staff.firstName} ${staff.lastName} from ${sessionDayStr}`);
+      }
+    }
+  } catch (err) {
+    console.error('[Midnight Auto-Logout] Error:', err.message);
+  }
+}
+
+setInterval(runMidnightAutoLogout, 5 * 60 * 1000);
+setTimeout(runMidnightAutoLogout, 5000);
 
 app.listen(process.env.PORT || 3000, () => console.log(`Kumon Server running`));
